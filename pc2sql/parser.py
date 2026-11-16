@@ -58,6 +58,7 @@ def _ports_from_fields(el: ET.Element, tag: str) -> list[Port]:
             outputgroup=_attr(f, "OUTPUTGROUP"),
             issortkey=_attr(f, "ISSORTKEY"),
             sortdirection=_attr(f, "SORTDIRECTION"),
+            keytype=_attr(f, "KEYTYPE"),
         ))
     return ports
 

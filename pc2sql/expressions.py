@@ -564,6 +564,29 @@ def _translate_iif(s: str) -> str:
     return "".join(out)
 
 
+def split_iif(expr: str) -> tuple[str, str, str] | None:
+    """Split a whole ``IIF(cond, then, else)`` expression into its arguments.
+
+    Returns ``None`` when ``expr`` is not a single top-level three-argument
+    ``IIF`` call; nested calls inside the arguments are kept as they are.
+    """
+    s = expr.strip()
+    if s[:3].upper() != "IIF" or (len(s) > 3 and (s[3].isalnum() or s[3] == "_")):
+        return None
+    j = 3
+    while j < len(s) and s[j].isspace():
+        j += 1
+    if j >= len(s) or s[j] != "(":
+        return None
+    end = _find_matching(s, j)
+    if end != len(s) - 1:
+        return None
+    parts = _split_top_level(s[j + 1:end])
+    if len(parts) != 3:
+        return None
+    return parts[0], parts[1], parts[2]
+
+
 # --- scalar functions ---------------------------------------------------------
 
 def _translate_scalars(s: str, sql_mode: bool = False) -> str:

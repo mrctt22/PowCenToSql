@@ -41,6 +41,7 @@ class Port:
     outputgroup: str = ""       # OUTPUTGROUP attribute (Union)
     issortkey: str = ""         # ISSORTKEY attribute (Sorter: YES on sort ports)
     sortdirection: str = ""     # SORTDIRECTION attribute (Sorter: ASCENDING / DESCENDING)
+    keytype: str = ""           # KEYTYPE attribute (source/target: PRIMARY KEY / NOT A KEY)
 
 
 @dataclass

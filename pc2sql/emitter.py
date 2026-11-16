@@ -32,7 +32,9 @@ Per-object details worth knowing:
   PowerCenter).
 * Expression / Aggregator -> ``LOCAL VARIABLE`` ports become a CROSS APPLY
   chain, so aggregates can reference them (``SUM(SALDO_CBI_IN)`` where the
-  variable is a constant).
+  variable is a constant).  A variable that reads its own previous-row value
+  (``IIF(cond, seed, prev)``) becomes window-function layers over the order
+  of the upstream Sorter instead of a forward reference.
 
 Two kinds of object are emitted outside the CTE chain:
 
@@ -48,7 +50,7 @@ from __future__ import annotations
 
 import re
 
-from .expressions import has_flattened_comments, translate, translate_sql
+from .expressions import has_flattened_comments, split_iif, translate, translate_sql
 from .ir import Edge, Mapping, MappingVariable, Node, Port
 
 
@@ -325,24 +327,191 @@ def _emit_sq(node: Node, m: Mapping) -> str:
 
 # --- relational (CTE) transformations ----------------------------------------
 
-def _local_variable_applies(node: Node, m: Mapping) -> tuple[list[str], dict[str, str]]:
-    """``LOCAL VARIABLE`` ports -> sequential CROSS APPLY lines + alias map.
+def _referenced_names(expr: str, names: list[str]) -> list[str]:
+    """The local-variable ``names`` used by ``expr``, in order of appearance."""
+    hits: list[tuple[int, str]] = []
+    for name in names:
+        mo = re.search(r"\b" + re.escape(name) + r"\b", expr, re.IGNORECASE)
+        if mo:
+            hits.append((mo.start(), name))
+    hits.sort()
+    return [name for _, name in hits]
 
-    A PowerCenter local variable is a row-level expression, evaluated before
-    the node's own expressions (and usable in any of them).  The CROSS APPLY
-    chain keeps that order, so a variable can reference the previous ones.
+
+def _blank_names(expr: str, names: list[str]) -> str:
+    """Replace the given port names with ``NULL`` (unsupported references)."""
+    for name in names:
+        expr = re.sub(r"\b" + re.escape(name) + r"\b", "NULL", expr, flags=re.IGNORECASE)
+    return expr
+
+
+def _window_order(node: Node, m: Mapping, in_map: dict[str, str]) -> list[str]:
+    """``ORDER BY`` items describing the row order PowerCenter sees.
+
+    Variable ports are evaluated row by row in pipeline order, which a Sorter
+    directly upstream defines.  Returns ``[]`` when there is no Sorter, in
+    which case the caller falls back to an arbitrary order (documented).
     """
+    for up_name in _upstreams(m, node):
+        up = m.nodes.get(up_name)
+        if up is None or up.type != "Sorter":
+            continue
+        items: list[str] = []
+        for p in up.ports:
+            if (p.issortkey or "").strip().upper() != "YES":
+                continue
+            col = next((ip for ip, src in in_map.items() if src == p.name), None)
+            if col is None:
+                continue
+            direction = "DESC" if (p.sortdirection or "").upper().startswith("DESC") else "ASC"
+            items.append(f"{_ident(col)} {direction}")
+        if items:
+            return items
+        break
+    return []
+
+
+def _local_variable_plan(
+    node: Node, m: Mapping, order_items: list[str]
+) -> tuple[list[tuple[str, list[str]]], list[str], dict[str, str], list[str]]:
+    """Translate the ``LOCAL VARIABLE`` ports of an Expression / Aggregator.
+
+    PowerCenter evaluates local variable ports in port order and keeps their
+    value from the previous row, so a port that references itself or a variable
+    declared *after* it is an accumulator: ``IIF(cond, seed, prev)``.  It cannot
+    be a plain ``CROSS APPLY`` (the referenced column would not exist yet), so
+    it becomes two window layers: a running count of the rows where ``cond``
+    holds tags each seed row with a group number, and the seed value is spread
+    over that group.
+
+    Returns ``(layers, applies, alias, notes)``: ``layers`` are the subqueries
+    to nest over the input, innermost first as ``(alias, body_lines)``;
+    ``applies`` are the ``CROSS APPLY`` lines of the plain variables; ``alias``
+    maps a variable name to the SQL reference of its value; ``notes`` are the
+    comments that document what could not be translated exactly.
+    """
+    variables = node.local_variables
+    names = [v.name for v in variables]
+    position = {n.lower(): i for i, n in enumerate(names)}
+    order = ", ".join(order_items) if order_items else "(SELECT NULL)"
+    running = f"ORDER BY {order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+
+    layers: list[tuple[str, list[str]]] = []
     applies: list[str] = []
     alias: dict[str, str] = {}
-    for idx, lv in enumerate(node.local_variables):
-        expr = _substitute(lv.expression, alias)
-        expr = _translate(expr, m)
-        name = f"lv{idx}"
-        applies.append(
-            f"    CROSS APPLY (SELECT {expr} AS {_ident(lv.name)}) {name}"
+    notes: list[str] = []
+    folded: set[str] = set()        # helper variables merged into an accumulator
+    source = "src"
+    seq = 0
+
+    for pos, variable in enumerate(variables):
+        if variable.name in folded:
+            continue
+        raw = (variable.expression or "").strip()
+        forward = [n for n in _referenced_names(raw, names) if position[n.lower()] >= pos]
+
+        holder = None
+        if len(forward) == 1:
+            if forward[0].lower() == variable.name.lower():
+                holder = variable
+            else:
+                candidate = variables[position[forward[0].lower()]]
+                if (candidate.expression or "").strip().lower() == variable.name.lower():
+                    holder = candidate
+        parts = split_iif(raw) if holder is not None else None
+        if parts is None or parts[2].strip().lower() != holder.name.lower():
+            if not forward:
+                expr = _translate(_substitute(raw, alias), m)
+                applies.append(f"    CROSS APPLY (SELECT {expr} AS {_ident(variable.name)}) lv{seq}")
+            else:
+                where = ", ".join(forward)
+                notes.append(
+                    f"--   NOTE: {variable.name} reads the previous-row value of {where} in a shape"
+                    f" that cannot be translated; the reference is emitted as NULL"
+                )
+                expr = _translate(_substitute(_blank_names(raw, forward), alias), m)
+                applies.append(f"    CROSS APPLY (SELECT {expr} AS {_ident(variable.name)}) lv{seq}")
+            alias[variable.name] = f"lv{seq}.{_ident(variable.name)}"
+            seq += 1
+            continue
+
+        cond = _translate(_substitute(parts[0], alias), m)
+        seed = _translate(_substitute(parts[1], alias), m)
+        group = f"__GRP_{variable.name}"
+        group_alias = f"grp{seq}"
+        seq += 1
+        layers.append((group_alias, [
+            "SELECT",
+            f"    {source}.*,",
+            f"    SUM(CASE WHEN {cond} THEN 1 ELSE 0 END) OVER ({running}) AS {_ident(group)}",
+        ]))
+        acc_alias = f"lv{seq}"
+        seq += 1
+        layers.append((acc_alias, [
+            "SELECT",
+            f"    {group_alias}.*,",
+            f"    MAX(CASE WHEN {cond} THEN {seed} END)"
+            f" OVER (PARTITION BY {group_alias}.{_ident(group)}) AS {_ident(variable.name)}",
+        ]))
+        source = acc_alias
+        alias[variable.name] = f"{acc_alias}.{_ident(variable.name)}"
+        if not order_items:
+            notes.append(
+                f"--   NOTE: {variable.name} accumulates the previous row; no Sorter is directly"
+                f" upstream, so the row order is arbitrary"
+            )
+        if holder is not variable:
+            folded.add(holder.name)
+            skip = {variable.name.lower(), holder.name.lower()}
+            used = any(
+                re.search(r"\b" + re.escape(holder.name) + r"\b", p.expression or "", re.IGNORECASE)
+                for p in node.ports if p.name.lower() not in skip
+            )
+            if used:
+                lag_alias = f"lv{seq}"
+                seq += 1
+                layers.append((lag_alias, [
+                    "SELECT",
+                    f"    {acc_alias}.*,",
+                    f"    LAG({acc_alias}.{_ident(variable.name)})"
+                    f" OVER (ORDER BY {order}) AS {_ident(holder.name)}",
+                ]))
+                source = lag_alias
+                alias[holder.name] = f"{lag_alias}.{_ident(holder.name)}"
+        notes.append(
+            f"--   previous-row variable: {variable.name} accumulates its own previous value"
+            f" ({holder.name}); translated as a carry-forward over the sorted rows"
         )
-        alias[lv.name] = f"{name}.{_ident(lv.name)}"
-    return applies, alias
+    return layers, applies, alias, notes
+
+
+def _indent_lines(lines: list[str], depth: int) -> list[str]:
+    """Prefix every physical line with ``depth`` indentation levels."""
+    pad = "    " * depth
+    out: list[str] = []
+    for line in lines:
+        for physical in line.split("\n"):
+            out.append(pad + physical)
+    return out
+
+
+def _nest_layers(
+    layers: list[tuple[str, list[str]]], src_lines: list[str]
+) -> list[str]:
+    """Render ``src_lines`` nested inside ``layers`` (innermost first)."""
+    out: list[str] = []
+    depth = 1
+    for _alias, body in reversed(layers):
+        out.append("    " * depth + "FROM (")
+        out.extend(_indent_lines(body, depth + 1))
+        depth += 1
+    out.append("    " * depth + "FROM (")
+    out.extend(_indent_lines(src_lines, depth + 1))
+    out.append("    " * depth + ") src")
+    for alias, _body in layers:
+        depth -= 1
+        out.append("    " * depth + f") {alias}")
+    return out
 
 
 def _rename_columns(node: Node, in_map: dict[str, str]) -> list[str]:
@@ -364,10 +533,13 @@ def _emit_expression(node: Node, m: Mapping) -> str:
         f"FROM {upstream[0]} /* + {len(upstream)-1} more inputs */"
 
     in_map = _input_map(m, node)
-    applies, lv_alias = _local_variable_applies(node, m)
+    layers, applies, lv_alias, notes = _local_variable_plan(
+        node, m, _window_order(node, m, in_map)
+    )
     rename_cols = _rename_columns(node, in_map)
 
     lines = [_banner(node)]
+    lines.extend(notes)
     lines.append(f"{_ident(node.name)} AS (")
 
     select_lines: list[tuple[str, str]] = []
@@ -387,13 +559,13 @@ def _emit_expression(node: Node, m: Mapping) -> str:
     # both the output expressions and any CROSS APPLY local variables.
     lines.append("    SELECT")
     lines.append(_render_select_list(select_lines))
-    lines.append("    FROM (")
-    if rename_cols:
-        lines.append("        SELECT " + ",\n               ".join(rename_cols))
-    else:
-        lines.append("        SELECT *")
-    lines.append(f"        {from_clause}")
-    lines.append("    ) src")
+    src_items = rename_cols or ["*"]
+    src_lines = ["SELECT " + src_items[0] + ("," if len(src_items) > 1 else "")]
+    src_lines.extend(f"       {col}," for col in src_items[1:-1])
+    if len(src_items) > 1:
+        src_lines.append(f"       {src_items[-1]}")
+    src_lines.append(from_clause)
+    lines.extend(_nest_layers(layers, src_lines))
     for a in applies:
         lines.append(a)
     lines.append(")")
@@ -412,7 +584,9 @@ def _emit_aggregator(node: Node, m: Mapping) -> str:
     from_clause = f"FROM {upstream[0]}" if len(upstream) == 1 else \
         f"FROM {upstream[0]} /* + {len(upstream)-1} more inputs */"
     in_map = _input_map(m, node)
-    applies, lv_alias = _local_variable_applies(node, m)
+    layers, applies, lv_alias, notes = _local_variable_plan(
+        node, m, _window_order(node, m, in_map)
+    )
 
     group_ports = [p for p in node.output_ports if (p.expressiontype or "").upper() == "GROUPBY"]
     agg_ports = [p for p in node.output_ports if (p.expressiontype or "").upper() != "GROUPBY"]
@@ -420,6 +594,7 @@ def _emit_aggregator(node: Node, m: Mapping) -> str:
     rename_cols = _rename_columns(node, in_map)
 
     lines = [_banner(node)]
+    lines.extend(notes)
     lines.append(f"{_ident(node.name)} AS (")
 
     select_lines: list[tuple[str, str]] = []
@@ -431,10 +606,11 @@ def _emit_aggregator(node: Node, m: Mapping) -> str:
 
     lines.append("    SELECT")
     lines.append(_render_select_list(select_lines))
-    lines.append("    FROM (")
-    lines.append("        SELECT " + ", ".join(rename_cols))
-    lines.append(f"        {from_clause}")
-    lines.append("    ) src")
+    src_lines = [
+        "SELECT " + (", ".join(rename_cols) or "*"),
+        from_clause,
+    ]
+    lines.extend(_nest_layers(layers, src_lines))
     for a in applies:
         lines.append(a)
     if group_ports:
@@ -688,14 +864,34 @@ def _emit_union(node: Node, m: Mapping) -> str:
 
 # --- Update Strategy (statement) ---------------------------------------------
 
+def _target_match_keys(
+    target: Node, mapped: list[tuple[str, str]]
+) -> tuple[list[str], bool]:
+    """Columns identifying a target row: its PRIMARY KEY, or a fallback.
+
+    The export carries ``KEYTYPE`` on every target field, so the physical key
+    is known; when the definition has no primary key (or none of its columns is
+    mapped) the first mapped column is used, as before.
+    """
+    mapped_names = {tf for tf, _ in mapped}
+    pk = [
+        p.name for p in target.ports
+        if (p.keytype or "").strip().upper() == "PRIMARY KEY" and p.name in mapped_names
+    ]
+    if pk:
+        return pk, True
+    return ([mapped[0][0]] if mapped else ["?"]), False
+
+
 def _emit_update_strategy(node: Node, m: Mapping, target: Node) -> str:
     """Update Strategy -> INSERT / UPDATE / DELETE / MERGE against its target.
 
     ``Update Strategy Expression`` is either a literal strategy constant
     (DD_INSERT / DD_UPDATE / DD_DELETE / DD_REJECT) or an expression that
     returns one of them per row (emitted as a MERGE).  The UPDATE / DELETE /
-    MERGE key is the target's first mapped column (documented assumption:
-    the physical key is not exported in this repository version).
+    MERGE match uses the target's ``PRIMARY KEY`` fields (``KEYTYPE`` in the
+    export); a target without a primary key falls back to its first mapped
+    column.
     """
     strategy = (node.attributes.get("Update Strategy Expression", "") or "").strip()
 
@@ -712,10 +908,22 @@ def _emit_update_strategy(node: Node, m: Mapping, target: Node) -> str:
             src_col = us_in_map.get(us_field, us_field)
             mapped.append((p.name, src_col))
 
+    keys, from_pk = _target_match_keys(target, mapped)
+    src_of = dict(mapped)
+    match = " AND ".join(
+        f"tgt.{_ident(k)} = src.{_ident(src_of.get(k, k))}" for k in keys
+    )
+
     lines = [_banner(node)]
     lines.append(f"--   strategy  : {strategy}")
     lines.append(f"--   target    : {target.name}")
     lines.append("--   (write is emitted here; the target definition is informational)")
+    lines.append(
+        "--   (join key = target PRIMARY KEY: " + ", ".join(keys) + ")"
+        if from_pk else
+        "--   (join key = first mapped column: " + ", ".join(keys)
+        + " - the target definition has no mapped PRIMARY KEY)"
+    )
 
     if strategy == "DD_INSERT":
         cols = ", ".join(_ident(tf) for tf, _ in mapped)
@@ -725,29 +933,28 @@ def _emit_update_strategy(node: Node, m: Mapping, target: Node) -> str:
         lines.append("        " + sel)
         lines.append(f"FROM {src_cte};")
     elif strategy == "DD_UPDATE":
-        key = mapped[0][0] if mapped else "?"
-        sets = ",\n    ".join(f"tgt.{_ident(tf)} = src.{_ident(sc)}" for tf, sc in mapped)
-        lines.append(f"--   (join key = first mapped column: {key})")
+        sets = [(tf, sc) for tf, sc in mapped if tf not in keys] or mapped
+        assignments = ",\n    ".join(
+            f"tgt.{_ident(tf)} = src.{_ident(sc)}" for tf, sc in sets
+        )
         lines.append(f"UPDATE {_ident(target.name)} tgt")
         lines.append("SET")
-        lines.append("    " + sets)
+        lines.append("    " + assignments)
         lines.append(f"FROM {src_cte} src")
-        lines.append(f"WHERE tgt.{_ident(key)} = src.{_ident(key)};")
+        lines.append(f"WHERE {match};")
     elif strategy == "DD_DELETE":
-        key = mapped[0][0] if mapped else "?"
         lines.append("DELETE tgt")
         lines.append(f"FROM {_ident(target.name)} tgt")
-        lines.append(f"INNER JOIN {src_cte} src ON tgt.{_ident(key)} = src.{_ident(key)};")
+        lines.append(f"INNER JOIN {src_cte} src ON {match};")
     elif strategy == "DD_REJECT":
         lines.append("-- (DD_REJECT: rows are rejected, no write emitted)")
     else:
-        key = mapped[0][0] if mapped else "?"
         sets = ",\n    ".join(f"tgt.{_ident(tf)} = src.{_ident(sc)}" for tf, sc in mapped)
         cols = ", ".join(_ident(tf) for tf, _ in mapped)
         sel = ", ".join(_ident(sc) for _, sc in mapped)
-        lines.append(f"--   (expression-driven strategy -> MERGE; key = {key})")
+        lines.append("--   (expression-driven strategy -> MERGE)")
         lines.append(f"MERGE INTO {_ident(target.name)} tgt")
-        lines.append(f"USING {src_cte} src ON tgt.{_ident(key)} = src.{_ident(key)}")
+        lines.append(f"USING {src_cte} src ON {match}")
         lines.append("WHEN MATCHED THEN UPDATE SET")
         lines.append("    " + sets)
         lines.append(f"WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({sel});")
