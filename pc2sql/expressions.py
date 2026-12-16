@@ -17,16 +17,19 @@ silently dropped.
 
 Conversions handled by the scalar passes (see each helper's docstring):
 ``CHR`` -> ``CHAR``, ``TO_CHAR`` -> ``CAST(... AS VARCHAR(255))`` (or
-``CONVERT(..., style)`` when the format is a known date format, or a
-``YEAR(...)`` extraction when the format is a year format),
+``CONVERT(..., style)`` when the format is a known full date format, or a
+date-part extraction for the year / two-digit formats ``MM``, ``DD``,
+``HH24``, ``HH12``, ``HH``, ``MI``, ``SS``),
 ``GET_DATE_PART(x, 'YYYY')`` -> ``YEAR(...)`` extraction,
 ``TO_DATE`` -> ``TRY_CONVERT(DATE, ...)``, ``TO_INTEGER`` -> ``TRY_CAST(... AS INT)``,
+``TO_DECIMAL`` -> ``TRY_CAST(... AS DECIMAL(38, scale))``,
 ``ZEROIFNULL`` -> ``COALESCE(..., 0)``, ``DATE_DIFF`` -> ``DATEDIFF(...)``,
 ``DECODE`` -> ``CASE ... END``, ``SUBSTR`` -> ``SUBSTRING``, and ``||`` -> ``+``.
 
 The database-dialect functions found in Source Qualifier SQL overrides are
 translated too (``translate_sql``): ``DATE 'x'`` -> ``CAST('x' AS DATE)``,
-``TRUNC``, ``ADD_MONTHS``, ``NVL``, ``SYSDATE`` / ``CURRENT_DATE``, and the
+``EXTRACT(unit FROM x)`` -> T-SQL date-part extraction, ``TRUNC``,
+``ADD_MONTHS``, ``NVL``, ``SYSDATE`` / ``CURRENT_DATE``, and the
 Teradata ``NOT x = y`` predicate.  Mapping variables (``$$DATA_ELAB``) become
 ``@DATA_ELAB`` references to the declarations the emitter writes.
 """
@@ -129,6 +132,17 @@ def _strip_inline_comment(s: str) -> str:
             if depth == 0:
                 break                      # trailing comment -> drop the tail
             end = _comment_end(s, i + 2, depth)
+            # A flattened comment can end at the comma that terminated a
+            # commented-out argument (``-- OLD_ARG,``).
+            # ``_comment_end`` resumes at that comma, but the code before the
+            # comment already ended with a comma: keeping it would leave an
+            # empty argument (``a, , b``).  The comma belongs to the comment,
+            # so drop it and resume at the argument after it.
+            if s[end:end + 1] == "," and "".join(out).rstrip().endswith(","):
+                end += 1
+                if "".join(out).endswith((" ", "\t")):
+                    while end < n and s[end] in " \t":
+                        end += 1
             if 0 < end < n and out:
                 prev = out[-1][-1:] if out[-1] else ""
                 nxt = s[end]
@@ -602,7 +616,8 @@ def _translate_scalars(s: str, sql_mode: bool = False) -> str:
         s = _replace_in_forms(s)
         s = _replace_isnull(s)
         s = _replace_replacestr(s)
-    s = _replace_conversions(s)   # CHR / TO_CHAR / TO_DATE
+    s = _replace_conversions(s)   # CHR / TO_CHAR / TO_DATE / TO_DECIMAL
+    s = _replace_extract(s)       # EXTRACT(unit FROM x) -> date-part call
     s = _replace_get_date_part(s)  # GET_DATE_PART(x, 'YYYY') -> year text
     s = _replace_to_integer(s)    # TO_INTEGER -> TRY_CAST(... AS INT)
     s = _replace_zeroifnull(s)    # ZEROIFNULL -> COALESCE(..., 0)
@@ -736,11 +751,67 @@ _ORACLE_FMT_TO_TSTYLE = {
 # year formats.
 _YEAR_FORMAT_DIGITS = {"YYYY": 4, "YYY": 3, "YY": 2, "Y": 1}
 
+# TO_CHAR formats that render a single two-digit date part.  Oracle (and
+# PowerCenter) pads these to two digits ('01'..'12'), so the T-SQL form adds
+# the leading zero.  HH12 and HH both mean the 12-hour clock (01-12); HH24 is
+# the 24-hour clock (00-23).
+_DATE_PART_FORMATS = {
+    "MM": "MONTH",
+    "DD": "DAY",
+    "HH24": "HOUR24",
+    "HH12": "HOUR12",
+    "HH": "HOUR12",
+    "MI": "MINUTE",
+    "SS": "SECOND",
+}
+
 
 def _year_text(expr: str, digits: int) -> str:
     """T-SQL text form of the year of ``expr``, keeping ``digits`` digits."""
     year = f"CAST(YEAR({expr}) AS VARCHAR(4))"
     return year if digits == 4 else f"RIGHT({year}, {digits})"
+
+
+def _date_part_value(kind: str, expr: str) -> str:
+    """T-SQL numeric expression for one date part (see ``_DATE_PART_FORMATS``)."""
+    if kind in ("MONTH", "DAY"):
+        return f"{kind}({expr})"
+    if kind == "HOUR24":
+        return f"DATEPART(HOUR, {expr})"
+    if kind == "HOUR12":
+        # 0-23 -> 1-12: 00 -> 12, 13 -> 1.
+        return f"((DATEPART(HOUR, {expr}) + 11) % 12) + 1"
+    return f"DATEPART({kind}, {expr})"
+
+
+def _date_part_text(expr: str, kind: str) -> str:
+    """Two-digit text form of a date part, matching Oracle TO_CHAR ('01')."""
+    value = _date_part_value(kind, expr)
+    return f"RIGHT('0' + CAST({value} AS VARCHAR(2)), 2)"
+
+
+def _unwrap_date_part_text(arg: str) -> str | None:
+    """``RIGHT('0' + CAST(MONTH(x) AS VARCHAR(2)), 2)`` -> ``MONTH(x)``.
+
+    Inverse of the output of ``_date_part_text`` for the parts emitted above;
+    used to drop the redundant round trip through text in
+    ``TO_INTEGER(TO_CHAR(x, 'MM'))``.  Only the recognisable date-part shapes
+    are unwrapped; anything else is left to the caller.
+    """
+    m = re.fullmatch(
+        r"RIGHT\s*\(\s*'0'\s*\+\s*CAST\s*\((?P<value>.+)\s+AS\s+VARCHAR\s*\(\s*2\s*\)\s*\)\s*,\s*2\s*\)",
+        arg.strip(),
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    value = m.group("value").strip()
+    prefixes = (
+        "MONTH(", "DAY(", "DATEPART(HOUR,", "DATEPART(MINUTE,", "DATEPART(SECOND,",
+    )
+    if value.endswith(")") and value.upper().startswith(prefixes):
+        return value
+    return None
 
 
 def _unwrap_year_text(arg: str) -> str | None:
@@ -770,11 +841,12 @@ def _replace_conversions(s: str) -> str:
     """Translate the PowerCenter conversion functions.
 
     Order matters: ``CHR`` is innermost (it can appear inside a ``TO_DATE``
-    argument), then ``TO_CHAR``, then ``TO_DATE``.
+    argument), then ``TO_CHAR``, then ``TO_DATE`` and ``TO_DECIMAL``.
     """
     s = _replace_chr(s)
     s = _replace_to_char(s)
     s = _replace_to_date(s)
+    s = _replace_to_decimal(s)
     return s
 
 
@@ -813,7 +885,9 @@ def _replace_to_char(s: str) -> str:
     A format that renders only the year (``YYYY``, and the last-digit forms
     ``YYY`` / ``YY`` / ``Y``) is rendered from ``YEAR(x)``: casting a date to
     VARCHAR without the format would give its text representation, not the
-    year.  Any other format is dropped (documented limitation).
+    year.  The numeric date parts ``MM``, ``DD``, ``HH24``, ``HH12`` / ``HH``,
+    ``MI`` and ``SS`` are rendered zero-padded to two digits, as Oracle does.
+    Any other format is dropped (documented limitation).
     """
     out: list[str] = []
     i = 0
@@ -831,8 +905,11 @@ def _replace_to_char(s: str) -> str:
                     fmt = parts[1].strip().strip("'\"")
                     style = _ORACLE_FMT_TO_TSTYLE.get(fmt.upper(), "")
                 digits = _YEAR_FORMAT_DIGITS.get(fmt.upper())
+                part = _DATE_PART_FORMATS.get(fmt.upper())
                 if digits:
                     out.append(_year_text(arg, digits))
+                elif part:
+                    out.append(_date_part_text(arg, part))
                 elif style:
                     out.append(f"CONVERT(VARCHAR({max(8, len(fmt))}), {arg}, {style})")
                 else:
@@ -873,6 +950,114 @@ def _replace_to_date(s: str) -> str:
                     out.append(f"TRY_CONVERT(DATE, {arg})")
                 i = end + 1
                 continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_to_decimal(s: str) -> str:
+    """``TO_DECIMAL(x [, scale])`` -> ``TRY_CAST(x AS DECIMAL(38, scale))``.
+
+    PowerCenter converts a string/number to a decimal with the given scale
+    (default 0, maximum 38).  Precision 38 is the maximum T-SQL supports and
+    matches PowerCenter's decimal capacity, so it preserves every possible
+    result digit instead of truncating to the precision of the target port.
+    ``TRY_CAST`` matches the NULL-on-unconvertible-value behaviour used for
+    ``TO_INTEGER`` / ``TO_DATE``.
+
+    When the scale is not a literal integer in 0..38 it cannot be placed in a
+    ``DECIMAL`` type specification; the call is left intact for the
+    untranslated-function warning.
+    """
+    def build(args: list[str]) -> str | None:
+        if len(args) == 1:
+            scale = "0"
+        elif len(args) == 2:
+            scale = args[1].strip()
+            if not re.fullmatch(r"\d+", scale) or int(scale) > 38:
+                return None
+        else:
+            return None
+        return f"TRY_CAST({args[0].strip()} AS DECIMAL(38, {scale}))"
+
+    return _rewrite_calls(s, "TO_DECIMAL", build)
+
+
+# EXTRACT(unit FROM x) is an Oracle/Teradata construct.  Units that map
+# cleanly to a T-SQL date function are translated; anything else is left
+# intact for the untranslated-function warning.
+_EXTRACT_DIRECT = frozenset({"YEAR", "MONTH", "DAY"})
+_EXTRACT_DATEPART = frozenset({"HOUR", "MINUTE", "SECOND"})
+_EXTRACT_FROM_RE = re.compile(r"(?<![A-Za-z0-9_])FROM\b", re.IGNORECASE)
+
+
+def _split_extract(body: str) -> tuple[str, str] | None:
+    """Split the body of ``EXTRACT(unit FROM x)`` into ``(unit, expression)``.
+
+    The ``FROM`` must be at parenthesis depth 0 and outside string literals,
+    so a nested expression that itself contains ``FROM`` is preserved.
+    Returns ``None`` when the body is not a well-formed extraction.
+    """
+    i = 0
+    n = len(body)
+    depth = 0
+    while i < n:
+        c = body[i]
+        if c == "'":
+            i = _string_end(body, i)
+            continue
+        if c == "(":
+            depth += 1
+            i += 1
+            continue
+        if c == ")":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 0:
+            m = _EXTRACT_FROM_RE.match(body, i)
+            if m:
+                unit = body[:i].strip().upper()
+                expr = body[m.end():].strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", unit) and expr:
+                    return unit, expr
+                return None
+        i += 1
+    return None
+
+
+def _replace_extract(s: str) -> str:
+    """``EXTRACT(unit FROM x)`` -> ``YEAR(x)`` / ``DATEPART(unit, x)``.
+
+    Oracle/Teradata EXTRACT is supported for the standard units YEAR, MONTH,
+    DAY (direct T-SQL functions) and HOUR, MINUTE, SECOND (via DATEPART).
+    Other units (for example the timezone ones) are not guessed: the call is
+    left untouched and reported as untranslated.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "'":
+            i = _skip_string_literal(s, i, out)
+            continue
+        if s[i] in "eE" and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            m = re.match(r"EXTRACT\s*\(", s[i:], re.IGNORECASE)
+            if m:
+                j = i + m.end() - 1
+                end = _find_matching(s, j)
+                if end != -1:
+                    split = _split_extract(s[j + 1:end])
+                    if split:
+                        unit, expr = split
+                        if unit in _EXTRACT_DIRECT:
+                            out.append(f"{unit}({_replace_extract(expr)})")
+                            i = end + 1
+                            continue
+                        if unit in _EXTRACT_DATEPART:
+                            out.append(f"DATEPART({unit}, {_replace_extract(expr)})")
+                            i = end + 1
+                            continue
         out.append(s[i])
         i += 1
     return "".join(out)
@@ -946,7 +1131,8 @@ def _replace_to_integer(s: str) -> str:
                 if end != -1:
                     arg = _replace_to_integer(s[j + 1:end].strip())
                     year = _unwrap_year_text(arg)
-                    out.append(year if year else f"TRY_CAST({arg} AS INT)")
+                    part = None if year else _unwrap_date_part_text(arg)
+                    out.append(year or part or f"TRY_CAST({arg} AS INT)")
                     i = end + 1
                     continue
         out.append(s[i])
@@ -1372,9 +1558,9 @@ def _replace_concat(s: str) -> str:
 # as untranslated.
 #
 # This is a whitelist of *handled* constructs, not an enumeration of the
-# unknown ones: any remaining PowerCenter function (TO_DECIMAL, ADD_MONTHS,
-# TRUNC, ...) is caught generically by simply not being in this
-# set.  DECODE and SUBSTR are now translated away by their own passes (into
+# unknown ones: any remaining PowerCenter function is caught generically by
+# simply not being in this set.
+# DECODE and SUBSTR are now translated away by their own passes (into
 # ``CASE ... END`` and ``SUBSTRING``), so -- like IIF / ISNULL / REPLACESTR --
 # they do not survive as ``NAME(`` in the output and are NOT whitelisted
 # themselves; the names they *emit* (CASE / WHEN / THEN / ELSE / END,

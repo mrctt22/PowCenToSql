@@ -91,8 +91,8 @@ Traduzioni principali:
 - **Condizionali**: `IIF(...)` → `CASE WHEN ... THEN ... END` (anche annidati), `DECODE(...)` → `CASE ... END`.
 - **NULL**: `ISNULL(x)` / `NOT ISNULL(x)` → predicati `IS NULL`/`IS NOT NULL`, `ZEROIFNULL(x)` → `COALESCE(x, 0)`, `NVL(a, b)` → `COALESCE(a, b)`.
 - **Stringhe**: `SUBSTR` → `SUBSTRING`, `REPLACESTR` → `REPLACE`, `CHR` → `CHAR`, `||` → `+`.
-- **Conversioni**: `TO_CHAR` → `CAST(... AS VARCHAR(...))` / `CONVERT` con stile per formati data riconosciuti / estrazione anno; `TO_DATE` → `TRY_CONVERT(DATE, ...)`, `TO_INTEGER` → `TRY_CAST(... AS INT)`, `GET_DATE_PART(x, 'YYYY')` → estrazione con `YEAR`.
-- **Date**: `DATE_DIFF` → `DATEDIFF`, `TRUNC` → `CAST(... AS DATE)` oppure `ROUND(..., 1)`, `ADD_MONTHS` → `DATEADD(MONTH, ...)`, `DATE 'x'` → `CAST('x' AS DATE)`, `SYSDATE`/`CURRENT_DATE` → `GETDATE()`.
+- **Conversioni**: `TO_CHAR` → `CAST(... AS VARCHAR(...))` / `CONVERT` con stile per formati data riconosciuti / estrazione di anno e parti data (`MM`, `DD`, `HH24`, `HH12`/`HH`, `MI`, `SS`, sempre a due cifre); `TO_DATE` → `TRY_CONVERT(DATE, ...)`, `TO_INTEGER` → `TRY_CAST(... AS INT)`, `TO_DECIMAL(x, s)` → `TRY_CAST(x AS DECIMAL(38, s))`, `GET_DATE_PART(x, 'YYYY')` → estrazione con `YEAR`.
+- **Date**: `DATE_DIFF` → `DATEDIFF`, `TRUNC` → `CAST(... AS DATE)` oppure `ROUND(..., 1)`, `ADD_MONTHS` → `DATEADD(MONTH, ...)`, `EXTRACT(unit FROM x)` → `YEAR(x)`/`MONTH(x)`/`DAY(x)` oppure `DATEPART(unit, x)`, `DATE 'x'` → `CAST('x' AS DATE)`, `SYSDATE`/`CURRENT_DATE` → `GETDATE()`.
 - **Predicati e aggregati**: `IN(x, a, b)` / `NOT IN(...)` → `x IN (...)` / `x NOT IN (...)`, operatori logici in maiuscolo, aggregati condizionali `FN(valore, condizione)` → `FN(CASE WHEN condizione THEN valore END)`, `NOT x = y` → `x <> y` (dialetto Teradata).
 - **Variabili di mapping**: `$$DATA_ELAB` → `@DATA_ELAB` (dichiarate dall'emitter).
 - **Commenti**: gestione di commenti `--` e `/* ... */`, anche quando l'esportazione ha appiattito un'intera espressione su una riga, con reflow su più righe per evitare che un commento "inghiotta" il codice successivo.
