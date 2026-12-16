@@ -22,6 +22,13 @@ Group-based transformations are expanded into one SQL object per output group:
 * Sorter           -> passthrough CTE (``SELECT DISTINCT`` when
   ``Distinct=YES``); sort keys are recorded as comments because T-SQL has no
   ordered relation and a CTE-level ORDER BY would not survive downstream.
+* Lookup Procedure -> CTE with a ``LEFT JOIN`` against the lookup source
+  (``Lookup Sql Override``, else ``Lookup table name`` + ``Lookup Source
+  Filter``), correlating ``Lookup condition`` between the lookup ports
+  (``lkp.``) and the pipeline ports (``src.``).  ``INPUT/OUTPUT`` ports pass
+  the pipeline value through, ``LOOKUP/OUTPUT`` / ``LOOKUP/RETURN/OUTPUT``
+  ports carry the looked-up value; an unmatched row keeps its pipeline columns
+  with NULL lookup values (passive lookup).
 * Update Strategy  -> an INSERT / UPDATE / DELETE / MERGE statement (a
   statement block, not a CTE) whose form follows ``Update Strategy Expression``.
 
@@ -59,6 +66,12 @@ def _ident(name: str) -> str:
     return "[" + name.replace("]", "]]") + "]"
 
 
+def _qualified(name: str) -> str:
+    """Bracket-quote a possibly schema-qualified name (``EQG.TABLE``)."""
+    parts = [part.strip() for part in name.split(".") if part.strip()]
+    return ".".join(_ident(part) for part in parts) if parts else _ident(name or "?")
+
+
 def _banner(node: Node) -> str:
     return (
         f"-- ==========================================================================\n"
@@ -79,7 +92,14 @@ def _upstreams(m: Mapping, node: Node) -> list[str]:
 
 
 def _translate(expr: str, m: Mapping) -> str:
-    """Translate a PowerCenter expression, resolving its mapping variables."""
+    """Translate a PowerCenter expression.
+
+    Mapping variables are resolved and unconnected-lookup calls
+    (``:LKP.<name>(...)``) become correlated scalar subqueries over the lookup
+    source, so an expression can call a lookup that no connector feeds.
+    """
+    if _LOOKUP_CALL_RE.search(expr):
+        expr = _rewrite_lookup_calls(expr, m)
     return translate(expr, m.variable_names)
 
 
@@ -862,6 +882,348 @@ def _emit_union(node: Node, m: Mapping) -> str:
     return "\n".join(lines)
 
 
+# --- Lookup (TYPE="Lookup Procedure") ----------------------------------------
+
+# "Lookup policy on multiple match" only picks among several matching rows, so
+# it is documented rather than reproduced: a LEFT JOIN returns them all.
+_LOOKUP_MULTI_MATCH = {
+    "USE ANY VALUE": "an arbitrary matching row (non-deterministic)",
+    "USE FIRST VALUE": "the first matching row",
+    "USE LAST VALUE": "the last matching row",
+    "REPORT ERROR": "PowerCenter fails the session when several rows match",
+}
+
+
+def _lookup_source_ports(node: Node) -> list[Port]:
+    """Ports read from the lookup source (``LOOKUP``, ``LOOKUP/OUTPUT``, return)."""
+    return [p for p in node.ports if "LOOKUP" in (p.porttype or "").upper()]
+
+
+def _lookup_output_ports(node: Node) -> list[Port]:
+    """Ports that carry a value from the lookup source downstream."""
+    return [p for p in _lookup_source_ports(node) if "OUTPUT" in (p.porttype or "").upper()]
+
+
+def _lookup_pipeline_ports(node: Node) -> list[Port]:
+    """Pipeline ports that pass through the lookup (``INPUT/OUTPUT`` / ``OUTPUT``).
+
+    A plain ``INPUT`` port only feeds the lookup condition and is not part of
+    the transformation's output, so it is not passed downstream.
+    """
+    return [
+        p for p in node.ports
+        if "LOOKUP" not in (p.porttype or "").upper()
+        and "OUTPUT" in (p.porttype or "").upper()
+    ]
+
+
+def _single_line_sql(m: Mapping, sql_text: str) -> str:
+    """Translate a source-dialect fragment into one line of T-SQL.
+
+    ``translate_sql`` reflows a flattened ``--`` comment onto its own line, and
+    a comment cannot be inlined into an ``ON`` clause or a derived table, so
+    whole comment lines are dropped (they are comments in the export too).
+    """
+    translated = translate_sql(sql_text, m.variable_names)
+    return " ".join(
+        line.strip() for line in translated.splitlines()
+        if line.strip() and not line.lstrip().startswith("--")
+    )
+
+
+def _emit_lookup(node: Node, m: Mapping) -> str:
+    """Lookup Procedure (the PowerCenter Lookup) -> CTE with a LEFT JOIN.
+
+    The lookup source is the ``Lookup Sql Override`` when it is not empty,
+    otherwise the ``Lookup table name``; ``Lookup Source Filter`` narrows
+    either one.  ``Lookup condition`` compares lookup ports with pipeline
+    ports (``ID_RAPPORTO = ID_RAPPORTO_IN``), so its operands are qualified
+    ``lkp.`` (lookup source) and ``src.`` (pipeline row).
+
+    A lookup is passive: a row without a match keeps its pipeline columns and
+    gets NULL lookup values, which is a LEFT JOIN.  ``INPUT/OUTPUT`` ports pass
+    the pipeline value through under their port name; ``LOOKUP/OUTPUT`` and
+    ``LOOKUP/RETURN/OUTPUT`` ports carry the lookup value.
+
+    Two shapes are reported instead of joined: a *dynamic* cache (PowerCenter
+    also writes the lookup source) and a stored-procedure source (there is no
+    relation to join).  An *unconnected* lookup has no connector feeding it -
+    PowerCenter calls it from an expression as ``:LKP.<name>(...)`` - so only
+    its source is emitted here; the calls are translated where they appear (see
+    ``_rewrite_lookup_calls``).
+    """
+    in_map = _input_map(m, node)
+    upstream = _upstream_refs(m, node)
+    drive = upstream[0] if upstream else ""
+
+    override = (node.attributes.get("Lookup Sql Override", "") or "").strip()
+    table_name = (node.attributes.get("Lookup table name", "") or "").strip()
+    source_filter = (node.attributes.get("Lookup Source Filter", "") or "").strip()
+    condition = (node.attributes.get("Lookup condition", "") or "").strip()
+    policy = (node.attributes.get("Lookup policy on multiple match", "") or "").strip()
+    source_type = (node.attributes.get("Source Type", "") or "").strip()
+
+    lines = [_banner(node)]
+    if override:
+        lines.append("--   lookup    : sql override"
+                     + (f"  (over {table_name})" if table_name else ""))
+    else:
+        lines.append("--   lookup    : "
+                     + (_qualified(table_name) if table_name else "(not specified)"))
+    if source_filter:
+        lines.append(f"--   filter    : {source_filter}")
+    lines.append(f"--   condition : {condition or '(none)'}")
+    if policy:
+        note = _LOOKUP_MULTI_MATCH.get(policy.upper(), "")
+        lines.append(f"--   policy    : {policy}" + (f"  ->  {note}" if note else ""))
+    lines.append("--   (passive lookup: a row without a match keeps its pipeline columns")
+    lines.append("--   and gets NULL lookup values, which the LEFT JOIN reproduces)")
+    if (node.attributes.get("Dynamic Lookup Cache", "") or "").strip().upper() == "YES":
+        lines.append("--   NOTE: dynamic lookup cache - PowerCenter also inserts/updates the")
+        lines.append("--   lookup source; the emitted join only reads it")
+    if override and has_flattened_comments(override):
+        lines.append("--   the export had flattened this override onto one line: its '--'")
+        lines.append("--   comments are back on their own lines (verify their extent)")
+
+    lookup_out = {p.name for p in _lookup_output_ports(node)}
+    pipeline_out = {p.name for p in _lookup_pipeline_ports(node)}
+
+    # select list: pipeline passthroughs keep their port name, lookup ports take
+    # the value of the aliased lookup source column of the same name
+    passthrough_items: list[tuple[str, str]] = []
+    for p in node.ports:
+        if p.name in pipeline_out:
+            col = in_map.get(p.name, p.name)
+            passthrough_items.append((f"src.{_ident(col)} AS {_ident(p.name)}", ""))
+    lookup_items: list[tuple[str, str]] = [
+        (f"lkp.{_ident(p.name)} AS {_ident(p.name)}", "")
+        for p in node.ports if p.name in lookup_out
+    ]
+
+    joinable = (
+        (not source_type or source_type.upper() == "DATABASE")
+        and bool(override or table_name)
+    )
+
+    if not joinable:
+        # A stored-procedure (or otherwise non-relational) lookup source cannot
+        # be joined: keep the pipeline columns flowing and leave the lookup
+        # values NULL so downstream references still resolve.
+        lines.append("--   WARNING: lookup source is "
+                     + (f"type {source_type!r}" if source_type else "not a database table")
+                     + "; the lookup values cannot be resolved and are emitted as NULL")
+        null_items = [(f"NULL AS {_ident(p.name)}", f"{p.name} (unresolved)") for p in node.ports
+                      if p.name in lookup_out]
+        select_items = passthrough_items + null_items
+        lines.append(f"{_ident(node.name)} AS (")
+        lines.append("    SELECT")
+        lines.append(_render_select_list(select_items or [("src.*", "")]))
+        lines.append(f"    FROM {drive} src" if drive else
+                     "    FROM (SELECT 1 AS __no_upstream) src")
+        lines.append(")")
+        return "\n".join(lines)
+
+    if not drive:
+        # Without a pipeline row there is nothing to look up against: emit the
+        # lookup source alone so downstream references stay resolvable.
+        lines.append("--   NOTE: no connector feeds this lookup (unconnected lookup): PowerCenter")
+        lines.append("--   calls it from an expression as :LKP.<name>(...); each call is emitted")
+        lines.append("--   as a scalar subquery, so this CTE is informational")
+        lines.append(f"{_ident(node.name)} AS (")
+        lines.append("    SELECT")
+        lines.append(_render_select_list(lookup_items or [("lkp.*", "")]))
+        lines.append("    FROM " + (
+            f"({_single_line_sql(m, override)}) lkp" if override
+            else f"{_qualified(table_name)} lkp"
+        ))
+        lines.append(")")
+        return "\n".join(lines)
+
+    # Lookup condition: lookup ports read lkp., pipeline ports read src.
+    subst: dict[str, str] = {}
+    unconnected: list[str] = []
+    for p in node.ports:
+        if "LOOKUP" in (p.porttype or "").upper():
+            subst[p.name] = f"lkp.{_ident(p.name)}"
+        else:
+            col = in_map.get(p.name)
+            subst[p.name] = f"src.{_ident(col)}" if col else "NULL"
+            if not col:
+                unconnected.append(p.name)
+    if unconnected:
+        lines.append("--   NOTE: pipeline port(s) " + ", ".join(unconnected)
+                     + " are not connected; the condition sees NULL for them")
+
+    on_parts: list[str] = []
+    if condition:
+        on_parts.append(_translate(_substitute(condition, subst), m))
+    else:
+        on_parts.append("1 = 1")
+        lines.append("--   NOTE: the lookup has no condition: every lookup row matches")
+    if source_filter:
+        on_parts.append("(" + _single_line_sql(m, source_filter) + ")")
+
+    select_items = passthrough_items + lookup_items
+    lines.append(f"{_ident(node.name)} AS (")
+    lines.append("    SELECT")
+    lines.append(_render_select_list(select_items or [("src.*", "")]))
+    lines.append(f"    FROM {drive} src")
+    if override:
+        lines.append("    LEFT JOIN (")
+        lines.extend(_indent_lines(translate_sql(override, m.variable_names).splitlines(), 2))
+        lines.append("    ) lkp")
+    else:
+        lines.append(f"    LEFT JOIN {_qualified(table_name)} lkp")
+    lines.append("        ON " + " AND ".join(on_parts))
+    lines.append(")")
+    return "\n".join(lines)
+
+
+# --- unconnected lookups (``:LKP.<name>(...)`` in an expression) --------------
+
+_LOOKUP_CALL_RE = re.compile(r":LKP\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.IGNORECASE)
+
+
+def _call_arguments(expr: str, open_idx: int) -> tuple[list[str], int] | None:
+    """Split the argument list of the call whose ``(`` is at ``open_idx``.
+
+    Returns ``(arguments, index_after_closing_paren)`` or ``None`` when the
+    parenthesis is never closed.  Commas inside nested calls and string
+    literals do not split arguments.
+    """
+    args: list[str] = []
+    i = open_idx
+    depth = 0
+    arg_start = open_idx + 1
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if expr[i] == "'":
+                    if i + 1 < n and expr[i + 1] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                last = expr[arg_start:i].strip()
+                if last:
+                    args.append(last)
+                return args, i + 1
+        elif ch == "," and depth == 1:
+            args.append(expr[arg_start:i].strip())
+            arg_start = i + 1
+        i += 1
+    return None
+
+
+def _lookup_return_port(node: Node) -> Port | None:
+    """Port an unconnected lookup call returns: the ``RETURN`` port, else the
+    first lookup/output port."""
+    for p in node.ports:
+        if "RETURN" in (p.porttype or "").upper():
+            return p
+    for p in _lookup_output_ports(node):
+        return p
+    return None
+
+
+def _lookup_scalar_subquery(node: Node, m: Mapping, args: list[str]) -> str | None:
+    """``:LKP.NAME(a, b)`` -> scalar subquery over the lookup source.
+
+    An unconnected lookup is invoked per row from an expression, so it becomes
+    a correlated subquery instead of a join.  The lookup source is wrapped in a
+    derived table that renames every referenced column to a generated
+    ``__LKPn`` name: an unqualified pipeline reference inside the subquery would
+    otherwise bind to the lookup column of the same name and the condition would
+    compare that column with itself.
+    """
+    condition = (node.attributes.get("Lookup condition", "") or "").strip()
+    override = (node.attributes.get("Lookup Sql Override", "") or "").strip()
+    table_name = (node.attributes.get("Lookup table name", "") or "").strip()
+    filter_text = (node.attributes.get("Lookup Source Filter", "") or "").strip()
+
+    returned = _lookup_return_port(node)
+    if returned is None or not (override or table_name):
+        return None
+
+    input_ports = [
+        p for p in node.ports
+        if "LOOKUP" not in (p.porttype or "").upper()
+        and "INPUT" in (p.porttype or "").upper()
+    ]
+    used_inputs = [
+        p for p in input_ports if re.search(r"\b" + re.escape(p.name) + r"\b", condition)
+    ] or input_ports
+    if used_inputs and len(used_inputs) != len(args):
+        # The call must pass one value per input port used in the condition;
+        # anything else cannot be matched to the condition, so leave it as-is.
+        return None
+    arg_map = {p.name: args[i] for i, p in enumerate(used_inputs)}
+
+    columns: dict[str, str] = {returned.name: "__LKP0"}
+    for p in _lookup_source_ports(node):
+        if p.name != returned.name and re.search(
+            r"\b" + re.escape(p.name) + r"\b", condition
+        ):
+            columns[p.name] = f"__LKP{len(columns)}"
+
+    prefix = "o." if override else ""
+    select_list = ", ".join(
+        f"{prefix}{_ident(col)} AS {_ident(alias)}" for col, alias in columns.items()
+    )
+    source = f"({_single_line_sql(m, override)}) o" if override else _qualified(table_name)
+    inner = f"SELECT {select_list} FROM {source}"
+    if filter_text:
+        inner += f" WHERE {_single_line_sql(m, filter_text)}"
+
+    subst = {name: f"lkp.{_ident(alias)}" for name, alias in columns.items()}
+    subst.update(arg_map)
+    cond = _substitute(condition, subst)
+    return (
+        f"(SELECT TOP 1 lkp.{_ident(columns[returned.name])} FROM ({inner}) lkp"
+        + (f" WHERE {cond}" if cond else "")
+        + ")"
+    )
+
+
+def _rewrite_lookup_calls(expr: str, m: Mapping) -> str:
+    """Replace every ``:LKP.<name>(...)`` call with its scalar subquery."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        mo = _LOOKUP_CALL_RE.search(expr, pos)
+        if mo is None:
+            break
+        parsed = _call_arguments(expr, mo.end() - 1)
+        if parsed is None:
+            break
+        args, end = parsed
+        name = mo.group(1)
+        node = m.nodes.get(name)
+        if node is None or "LOOKUP" not in node.type.upper():
+            node = next(
+                (n for n in m.nodes.values()
+                 if n.definition.lower() == name.lower() and "LOOKUP" in n.type.upper()),
+                None,
+            )
+        subquery = _lookup_scalar_subquery(node, m, args) if node is not None else None
+        if subquery is None:
+            out.append(expr[pos:end])            # unknown/unusable lookup: leave it
+        else:
+            out.append(expr[pos:mo.start()])
+            out.append(subquery)
+        pos = end
+    out.append(expr[pos:])
+    return "".join(out)
+
+
 # --- Update Strategy (statement) ---------------------------------------------
 
 def _target_match_keys(
@@ -1037,6 +1399,8 @@ def emit(m: Mapping) -> str:
             cte_lines.append(_emit_union(node, m))
         elif node.type == "Router":
             cte_lines.extend(_emit_router(node, m))
+        elif node.type in ("Lookup Procedure", "Lookup"):
+            cte_lines.append(_emit_lookup(node, m))
         elif node.type == "Update Strategy":
             continue                       # statement, emitted after the WITH block
         else:

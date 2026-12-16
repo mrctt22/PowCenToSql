@@ -4,7 +4,10 @@ Only reads what it needs and makes no assumptions beyond the standard
 POWERMART layout:  POWERMART/REPOSITORY/FOLDER with SOURCE, TARGET and
 MAPPING children.  Inside a MAPPING, TRANSFORMATION elements are reusable
 definitions, INSTANCE elements are the instances, and CONNECTOR elements
-are the edges between instances.
+are the edges between instances.  FOLDER-level TRANSFORMATION elements are
+the folder's reusable definitions: an INSTANCE references them by
+TRANSFORMATION_NAME exactly like a mapping-local one (this is where reusable
+``LKP_*`` lookups live).
 
 Group-based transformations (Router / Union / Joiner) carry extra structure
 that is parsed here and surfaced on the IR:
@@ -87,6 +90,20 @@ def _field_dependencies(el: ET.Element) -> list[tuple[str, str]]:
     for fd in el.findall("FIELDDEPENDENCY"):
         out.append((_attr(fd, "INPUTFIELD"), _attr(fd, "OUTPUTFIELD")))
     return out
+
+
+def _transformation_node(el: ET.Element) -> Node:
+    """A ``<TRANSFORMATION>`` definition (mapping-local or folder-level)."""
+    return Node(
+        name=_attr(el, "NAME"),
+        type=_attr(el, "TYPE"),
+        definition=_attr(el, "NAME"),
+        ports=_ports_from_fields(el, "TRANSFORMFIELD"),
+        attributes=_table_attributes(el),
+        groups=_groups(el),
+        field_dependencies=_field_dependencies(el),
+        templatename=_attr(el, "TEMPLATENAME"),
+    )
 
 
 def _mapping_variables(el: ET.Element) -> list[MappingVariable]:
@@ -268,19 +285,15 @@ def parse(path: str) -> Mapping:
             mapping.name = _attr(m, "NAME")
             mapping.variables = _mapping_variables(m)
 
-            # transformation definitions
+            # transformation definitions: folder-level reusable ones (referenced
+            # by TRANSFORMATION_NAME from the instances, like LKP_* lookups) come
+            # first so a mapping-local definition of the same name wins.
             trans_defs: dict[str, Node] = {}
+            for tr in folder.findall("TRANSFORMATION"):
+                node = _transformation_node(tr)
+                trans_defs[node.name] = node
             for tr in m.findall("TRANSFORMATION"):
-                node = Node(
-                    name=_attr(tr, "NAME"),
-                    type=_attr(tr, "TYPE"),
-                    definition=_attr(tr, "NAME"),
-                    ports=_ports_from_fields(tr, "TRANSFORMFIELD"),
-                    attributes=_table_attributes(tr),
-                    groups=_groups(tr),
-                    field_dependencies=_field_dependencies(tr),
-                    templatename=_attr(tr, "TEMPLATENAME"),
-                )
+                node = _transformation_node(tr)
                 trans_defs[node.name] = node
 
             # instances -> nodes (copy definition structure, keep instance name)
