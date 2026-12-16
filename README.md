@@ -62,6 +62,31 @@ La TMP riusa parser, IR e traduzione espressioni della CTE; cambia solo l'emitte
 
 Richiede SQL Server 2012+ (il codice generato usa già `TRY_CAST`/`TRY_CONVERT`) e il permesso di creare tabelle in `tempdb`.
 
+## CTE o TMP: confronto
+
+Le due versioni condividono parser, IR e traduzione delle espressioni; cambia solo l'emitter. La CTE genera un unico blocco `WITH`, la TMP materializza ogni passo in una tabella temporanea locale.
+
+| Aspetto | Versione CTE (`pc2sql_cte`) | Versione TMP (`pc2sql_tmp`) |
+|---|---|---|
+| Oggetto SQL per ogni oggetto PowerCenter | CTE `[nome] AS (...)` | tabella temporanea locale `[#nome]` |
+| Visibilità | solo l'istruzione immediatamente successiva al `WITH` | tutto il batch/sessione |
+| Mapping con più target | non supportati dall'emitter attuale: solo la prima scrittura finale vede le CTE, le successive falliscono (`Invalid object name`) | supportati: ogni scrittura finale legge gli stessi temp table |
+| Condivisione dei risultati tra rami/target | possibile solo dentro il singolo statement; per più target bisognerebbe duplicare la catena `WITH` | ogni passo è calcolato una volta e riusato da tutti i rami |
+| Materializzazione | nessuna: le CTE possono essere fuse/ottimizzate nello statement | ogni passo viene scritto in `tempdb` |
+| Prestazioni | in genere migliori su mapping lineari con filtri selettivi (filter pushdown) | overhead di scrittura/lettura per passo e perdita di pushdown tra passi; può aiutare su piani complessi o con riuso |
+| Statistiche/piani | l'ottimizzatore vede un unico statement | ogni temp table ha statistiche e un confine di piano; più statement da compilare |
+| Riesecuzione nella stessa sessione | nessuna pulizia necessaria | cleanup iniziale con `IF OBJECT_ID(...) IS NOT NULL DROP TABLE ...` |
+| Atomicità | la catena CTE e la scrittura finale sono un'unica istruzione (per target) | più istruzioni indipendenti: in autocommit non c'è atomicità tra passi/target; usare una transazione esplicita se serve |
+| Permessi | SELECT sulle sorgenti e INSERT/UPDATE/DELETE sui target | anche CREATE TABLE in `tempdb` |
+| Ispezione dei risultati intermedi | non disponibile dopo l'esecuzione | possibile in SSMS finché la sessione resta aperta |
+| `GO` e variabili | niente `GO`: i `DECLARE` restano validi per il batch | niente `GO`: i `DECLARE` restano validi per il batch |
+| Ordine delle righe | non garantito | non garantito |
+
+Quando usare quale:
+
+- **CTE**: mapping con un solo target, pipeline lineare, script più leggero e senza oggetti in `tempdb`; è la versione più vicina a un'unica query ottimizzabile.
+- **TMP**: mapping con più target, diramazioni che convergono, necessità di condividere i risultati intermedi o di ispezionarli; è l'unica versione che oggi gestisce correttamente i mapping multi-target come `CAR_FUG_ST_EG_REP_STAT_AGGR_2017`, `CAR_FUG_ST_EG_REP_STAT_ANNO_CORR_2017` ed `EG_FUG_REP_1016_V2`.
+
 ## Architettura
 
 La pipeline è composta da tre fasi:
