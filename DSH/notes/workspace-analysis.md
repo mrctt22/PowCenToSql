@@ -16,12 +16,14 @@ La conversione di `CAR_FUG_ST_FASCIA_2017.xml` è stata provata con successo.
 
 | Percorso | Ruolo |
 |---|---|
-| `run_pc2sql.py` | CLI: `python run_pc2sql.py <mapping.xml> [-o output.sql]` |
-| `pc2sql/__init__.py` | API pubblica: `convert`, `parse`, `emit`, `ir`, `expressions` |
-| `pc2sql/parser.py` | XML PowerCenter → IR |
-| `pc2sql/ir.py` | Classi IR: `Mapping`, `Node`, `Edge`, `Port`, `Group`, `MappingVariable` |
-| `pc2sql/expressions.py` | Traduzione espressioni PowerCenter → T-SQL |
-| `pc2sql/emitter.py` | IR → script T-SQL |
+| `run_pc2sql_cte.py` | CLI CTE: `python run_pc2sql_cte.py <mapping.xml> [-o output.sql]` |
+| `run_pc2sql_tmp.py` | CLI TMP: `python run_pc2sql_tmp.py <mapping.xml> [-o output.sql]` |
+| `pc2sql_cte/__init__.py` | API pubblica CTE: `convert`, `parse`, `emit`, `ir`, `expressions` |
+| `pc2sql_cte/parser.py` | XML PowerCenter → IR |
+| `pc2sql_cte/ir.py` | Classi IR: `Mapping`, `Node`, `Edge`, `Port`, `Group`, `MappingVariable` |
+| `pc2sql_cte/expressions.py` | Traduzione espressioni PowerCenter → T-SQL |
+| `pc2sql_cte/emitter.py` | IR → script T-SQL (CTE) |
+| `pc2sql_tmp/emitter.py` | IR → script T-SQL (tabelle temporanee) |
 | `*.xml` / `*.sql` (root) | Esempi di mapping e relativi output (ignorati da git) |
 | `oldfiles/` | Esempi/output di versioni precedenti (ignorati da git) |
 | `.gitignore` | Ignora `*.sql`, `*.xml`, `_test_*` |
@@ -36,7 +38,7 @@ XML PowerCenter -> parser -> IR (Mapping) -> emitter -> T-SQL
                          expressions
 ```
 
-### Parser (`pc2sql/parser.py`)
+### Parser (`pc2sql_cte/parser.py`)
 
 - Legge il layout `POWERMART/REPOSITORY/FOLDER`.
 - Gestisce `SOURCE`/`TARGET` riutilizzabili, `TRANSFORMATION` (anche a livello folder, es. lookup `LKP_*`;
@@ -47,7 +49,7 @@ XML PowerCenter -> parser -> IR (Mapping) -> emitter -> T-SQL
 - Robustezza su XML malformati da browser/re-save: scarta testo prima del primo `<`, ripara `<`, `&`, `"`
   non escapati negli attributi, gestisce virgolette interne alle espressioni con uno scanner dedicato.
 
-### IR (`pc2sql/ir.py`)
+### IR (`pc2sql_cte/ir.py`)
 
 - `Port`: tipo (INPUT/OUTPUT/INPUT-OUTPUT/LOCAL VARIABLE), espressione, tipo dati, attributi specifici
   (gruppo, `REF_FIELD`, `OUTPUTGROUP`, sort key, chiave primaria).
@@ -58,7 +60,7 @@ XML PowerCenter -> parser -> IR (Mapping) -> emitter -> T-SQL
 - `MappingVariable`: `$$NOME` (con `reference_name` senza `$$`), tipo, default, descrizione.
 - `Mapping`: nodi, archi, ordine topologico, variabili e helper per sorgenti/target.
 
-### Espressioni (`pc2sql/expressions.py`)
+### Espressioni (`pc2sql_cte/expressions.py`)
 
 Traduzione best-effort, estensibile (casi in `_translate_scalars`). Copre:
 
@@ -75,7 +77,7 @@ Traduzione best-effort, estensibile (casi in `_translate_scalars`). Copre:
 Le funzioni non riconosciute producono `-- WARNING: untranslated function: NOME(...)`.
 Le `Sql Query` override dei Source Qualifier passano da `translate_sql` (dialetto Oracle/Teradata → T-SQL).
 
-### Emitter (`pc2sql/emitter.py`)
+### Emitter CTE (`pc2sql_cte/emitter.py`)
 
 Genera `DECLARE` variabili, poi `WITH` di CTE in ordine di flusso, poi `INSERT` finale verso il target.
 
@@ -98,6 +100,17 @@ Genera `DECLARE` variabili, poi `WITH` di CTE in ordine di flusso, poi `INSERT` 
 Identificatori quotati con `[...]`, nomi qualificati quotati parte per parte
 (`SCHEMA.TABELLA` → `[SCHEMA].[TABELLA]`).
 
+### Emitter TMP (`pc2sql_tmp/emitter.py`) — tabelle temporanee
+
+Condivide parser, IR ed `expressions.py` con `pc2sql_cte`; cambia solo l'emitter. Ogni relazione diventa una tabella temporanea locale `#nome`, materializzata con `SELECT * INTO [#nome] FROM (...corpo...) AS src;`.
+
+- I nomi sono allocati da `_Names`: prefisso `#`, massimo 116 caratteri (troncamento + hash deterministico oltre il limite), unicità case-insensitive, nomi composti `<router>__<group>` per i gruppi Router.
+- Cleanup all'inizio del batch con `IF OBJECT_ID(N'tempdb..#nome') IS NOT NULL DROP TABLE [#nome];` (compatibile con SQL Server 2012+).
+- Nessuna clausola `WITH`: tutte le materializzazioni precedono le scritture finali; i target multipli condividono gli stessi temp table (con le CTE ogni target richiederebbe una catena separata, perché lo scope della CTE è la singola istruzione).
+- `INSERT` finali e Update Strategy leggono i `[#...]`; niente `GO` (le variabili `DECLARE @...` restano valide); nessuna transazione automatica.
+- I riferimenti a monte sono risolti anche per i rami Router (Joiner/Union) tramite `_upstream_ref_for_edge`.
+- Test: `DSH/tests/test_tmp_emitter.py`; smoke con `DSH/tests/smoke_convert.py --tmp`.
+
 ## Esempi presenti
 
 - Root: varianti `CAR_FUG_ST_EG_*_2017` (aggr, dett, stima uscite), `CAR_FUG_ST_FASCIA_2017`,
@@ -116,6 +129,7 @@ Identificatori quotati con `[...]`, nomi qualificati quotati parte per parte
   alimenta finestre/righe precedenti.
 - Grafi sconnessi/parziali non danno errore: gli oggetti vengono accodati.
 - La CLI non valida la presenza del valore dopo `-o` (se manca, `IndexError`).
+- La versione TMP materializza ogni passo in `tempdb`: niente spinta dei filtri attraverso i passi e maggiore uso di spazio; in cambio consente di condividere i risultati tra più target e di ispezionare i passi intermedi.
 - Non ci sono test nel repo: eventuali regressioni vanno verificate con i test in `DSH/tests/` e confrontando gli output campione.
 - `TO_CHAR` gestisce i formati data completi e le parti data `YYYY`/`YY`/... , `MM`, `DD`, `HH24`, `HH12`/`HH`, `MI`, `SS` (due cifre, con zeri iniziali); altri formati (es. `'MONTH'`) ricadono su `CAST(x AS VARCHAR(255))`.
 - `*.sql` e `*.xml` sono ignorati da git: attenzione a non aspettarsi che i campioni siano versionati.
@@ -126,5 +140,6 @@ Identificatori quotati con `[...]`, nomi qualificati quotati parte per parte
 - `DSH/notes/workspace-analysis.md` — questo documento.
 - `DSH/tests/smoke_convert.py` — smoke test su tutti gli XML (opzioni `--file`, `--include-oldfiles`).
 - `DSH/tests/test_expressions.py` — test di regressione per `EXTRACT`, `TO_DECIMAL` e per l'IIF con argomento commentato.
+- `DSH/tests/test_tmp_emitter.py` — test di regressione dell'emitter TMP (naming temp, struttura, multi-target, Update Strategy).
 - `DSH/out/` — output degli esperimenti.
 - `DSH/scratch/` — appunti temporanei.

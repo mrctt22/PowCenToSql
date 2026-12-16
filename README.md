@@ -4,6 +4,8 @@
 
 Ogni oggetto PowerCenter (Source Definition, Target Definition, Source Qualifier, Expression, Aggregator, Filter, Router, Joiner, Union, Sorter, Lookup, Update Strategy, ...) viene tradotto in un oggetto SQL dedicato (una CTE o un blocco di istruzioni), mantenendo il nome originale come commento e concatenando gli oggetti nell'ordine del flusso dati. Le trasformazioni non vengono fuse in un'unica `SELECT`: lo script generato resta leggibile e tracciabile rispetto al mapping di partenza.
 
+Sono disponibili due emettitori: **CTE** (`pc2sql_cte`, genera CTE) e **TMP** (`pc2sql_tmp`, genera tabelle temporanee locali). Il parser, l'IR e il traduttore di espressioni sono condivisi; i due package restano separati.
+
 ## Requisiti
 
 - Python 3.10+ (sviluppato e testato con Python 3.13)
@@ -14,8 +16,8 @@ Ogni oggetto PowerCenter (Source Definition, Target Definition, Source Qualifier
 ### Riga di comando
 
 ```bash
-python run_pc2sql.py <mapping.xml>
-python run_pc2sql.py <mapping.xml> -o output.sql
+python run_pc2sql_cte.py <mapping.xml>
+python run_pc2sql_cte.py <mapping.xml> -o output.sql
 ```
 
 Senza `-o` lo script SQL viene stampato su standard output; con `-o` viene scritto sul file indicato.
@@ -23,18 +25,42 @@ Senza `-o` lo script SQL viene stampato su standard output; con `-o` viene scrit
 È possibile eseguire anche il parser singolarmente per ispezionare il grafo del mapping:
 
 ```bash
-python pc2sql/parser.py <mapping.xml>
+python pc2sql_cte/parser.py <mapping.xml>
 ```
 
 ### Come libreria
 
 ```python
-from pc2sql import convert, parse, emit
+from pc2sql_cte import convert, parse, emit
 
 sql = convert("mapping.xml")      # XML -> T-SQL
 mapping = parse("mapping.xml")    # XML -> IR (ir.Mapping)
 sql = emit(mapping)               # IR -> T-SQL (equivalente a convert)
 ```
+
+### Versione TMP — tabelle temporanee
+
+```bash
+python run_pc2sql_tmp.py <mapping.xml>
+python run_pc2sql_tmp.py <mapping.xml> -o output.sql
+```
+
+Come libreria:
+
+```python
+from pc2sql_tmp import convert
+sql = convert("mapping.xml")
+```
+
+La TMP riusa parser, IR e traduzione espressioni della CTE; cambia solo l'emitter. Ogni oggetto intermedio diventa una **tabella temporanea locale** (`#nome`) invece di una CTE. Le differenze principali rispetto alla versione CTE:
+
+- all'inizio dello script viene emesso il cleanup dei temp table (`IF OBJECT_ID(...) IS NOT NULL DROP TABLE ...`) per poter rieseguire lo script nella stessa sessione;
+- ogni oggetto viene materializzato con `SELECT * INTO [#nome] FROM (...corpo...) AS src;`;
+- tutte le materializzazioni precedono le scritture finali, quindi un mapping con più target (o con rami che convergono) riusa gli stessi risultati intermedi; con le CTE ogni target richiederebbe una catena separata;
+- niente `GO` tra le istruzioni, così i `DECLARE @variabile` restano visibili per tutto il batch;
+- nessuna transazione automatica: lo script è una sequenza di istruzioni; avvolgerlo in `BEGIN TRAN ... COMMIT` in ambienti critici è consigliato.
+
+Richiede SQL Server 2012+ (il codice generato usa già `TRY_CAST`/`TRY_CONVERT`) e il permesso di creare tabelle in `tempdb`.
 
 ## Architettura
 
@@ -47,7 +73,7 @@ XML PowerCenter  ->  parser  ->  IR (ir.Mapping)  ->  emitter  ->  T-SQL
                           espressioni e SQL)
 ```
 
-### `pc2sql/parser.py` — XML → IR
+### `pc2sql_cte/parser.py` — XML → IR
 
 Legge il layout standard `POWERMART/REPOSITORY/FOLDER`:
 
@@ -71,7 +97,7 @@ Le esportazioni PowerCenter salvate da browser o ri-salvate contengono spesso di
 
 Per XML ben formati queste fasi non alterano nulla.
 
-### `pc2sql/ir.py` — Rappresentazione intermedia
+### `pc2sql_cte/ir.py` — Rappresentazione intermedia
 
 L'IR è **oggetto-per-oggetto**, speculare al modello PowerCenter:
 
@@ -82,7 +108,7 @@ L'IR è **oggetto-per-oggetto**, speculare al modello PowerCenter:
 - `MappingVariable`: variabile di mapping (`$$NAME`, tipo, default, descrizione), con `reference_name` senza prefisso `$$`.
 - `Mapping`: contiene nodi, archi, ordine topologico, variabili e helper per accedere a sorgenti/target.
 
-### `pc2sql/expressions.py` — Traduzione espressioni e SQL
+### `pc2sql_cte/expressions.py` — Traduzione espressioni e SQL
 
 Traduce le espressioni PowerCenter in sintassi T-SQL, con approccio estensibile e **best-effort**: ciò che non viene riconosciuto non viene perso silenziosamente.
 
@@ -105,7 +131,7 @@ Le funzioni non riconosciute vengono segnalate con un commento inline:
 
 Le `Sql Query` override dei Source Qualifier passano da `translate_sql`, che converte i costrutti del dialetto sorgente (Oracle/Teradata) in T-SQL.
 
-### `pc2sql/emitter.py` — IR → T-SQL
+### `pc2sql_cte/emitter.py` — IR → T-SQL
 
 Genera uno script con `WITH` di CTE concatenate in ordine di flusso, seguite dall'`INSERT` finale verso il target.
 
@@ -130,7 +156,7 @@ Tutti gli identificatori sono quotati con parentesi quadre; nomi qualificati (`S
 ## Esempio
 
 ```bash
-python run_pc2sql.py CAR_FUG_ST_FASCIA_2017.xml -o CAR_FUG_ST_FASCIA_2017.sql
+python run_pc2sql_cte.py CAR_FUG_ST_FASCIA_2017.xml -o CAR_FUG_ST_FASCIA_2017.sql
 ```
 
 Lo script risultante contiene:
@@ -151,17 +177,21 @@ INSERT INTO [ST_FASCIA_2017] (...) SELECT ...
 
 | Percorso | Descrizione |
 |---|---|
-| `run_pc2sql.py` | CLI di conversione |
-| `pc2sql/parser.py` | Parser XML PowerCenter → IR |
-| `pc2sql/ir.py` | Classi della rappresentazione intermedia |
-| `pc2sql/expressions.py` | Traduttore espressioni/funzioni PowerCenter → T-SQL |
-| `pc2sql/emitter.py` | Generatore T-SQL dall'IR |
+| `run_pc2sql_cte.py` | CLI di conversione (CTE) |
+| `run_pc2sql_tmp.py` | CLI di conversione (TMP, tabelle temporanee) |
+| `pc2sql_cte/parser.py` | Parser XML PowerCenter → IR |
+| `pc2sql_cte/ir.py` | Classi della rappresentazione intermedia |
+| `pc2sql_cte/expressions.py` | Traduttore espressioni/funzioni PowerCenter → T-SQL |
+| `pc2sql_cte/emitter.py` | Generatore T-SQL dall'IR (CTE) |
+| `pc2sql_tmp/emitter.py` | Generatore T-SQL dall'IR (temp table) |
+| `DSH/` | Note, test e strumenti di supporto |
 | `*.xml` / `*.sql` | Esempi di esportazioni PowerCenter e output generati (ignorati da git) |
 | `oldfiles/` | Esempi e output di versioni precedenti (ignorati da git) |
 
 ## Note e limiti
 
-- La traduzione delle espressioni è **best-effort ed estensibile**: si estende aggiungendo nuovi casi in `pc2sql/expressions.py` (es. i passaggi di `_translate_scalars`).
+- La traduzione delle espressioni è **best-effort ed estensibile**: si estende aggiungendo nuovi casi in `pc2sql_cte/expressions.py` (es. i passaggi di `_translate_scalars`).
 - Le funzioni non riconosciute sono evidenziate con `-- WARNING: untranslated function: ...` per evitare di perdere logica di business.
-- Una CTE T-SQL non garantisce l'ordine delle righe: le chiavi di ordinamento dei Sorter restano documentali, salvo dove servono a finestre/righe precedenti.
+- Una CTE T-SQL non garantisce l'ordine delle righe: le chiavi di ordinamento dei Sorter restano documentali, salvo dove servono a finestre/righe precedenti. Lo stesso vale per le tabelle temporanee della versione TMP.
 - Gli oggetti sconnessi o grafi parziali non causano errori: vengono comunque accodati in ordine di inserimento.
+- Nella TMP ogni passo intermedio viene materializzato in `tempdb`: a fronte di un maggiore uso di spazio e di possibili differenze nei piani di esecuzione (i filtri non vengono più spinti attraverso i passi), si guadagna la condivisione dei risultati tra più target.

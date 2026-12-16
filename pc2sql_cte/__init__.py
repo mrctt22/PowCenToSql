@@ -1,4 +1,4 @@
-"""pc2sql — PowerCenter repository export -> SQL Server instruction generator.
+"""pc2sql_cte — PowerCenter repository export -> SQL Server instruction generator.
 
 Pipeline:  parser (XML -> IR)  ->  IR (object-per-object graph)  ->  emitter (IR -> T-SQL).
 """

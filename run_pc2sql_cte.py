@@ -2,17 +2,17 @@
 """CLI: generate SQL Server instructions from a PowerCenter XML export.
 
 Usage:
-    python run_pc2sql.py <mapping.xml> [-o output.sql]
+    python run_pc2sql_cte.py <mapping.xml> [-o output.sql]
 """
 
 import sys
 
-from pc2sql import convert
+from pc2sql_cte import convert
 
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: python run_pc2sql.py <mapping.xml> [-o output.sql]", file=sys.stderr)
+        print("usage: python run_pc2sql_cte.py <mapping.xml> [-o output.sql]", file=sys.stderr)
         return 2
 
     xml_path = argv[1]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the function-translation fixes in pc2sql.
+"""Regression tests for the function-translation fixes in pc2sql_cte.
 
 Run from the repository root:
     python DSH/tests/test_expressions.py
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pc2sql import convert, expressions as ex  # noqa: E402
+from pc2sql_cte import convert, expressions as ex  # noqa: E402
 
 UNTRANSLATED = "WARNING: untranslated function"
 

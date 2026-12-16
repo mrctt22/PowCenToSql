@@ -31,13 +31,13 @@ from pathlib import Path
 if __package__:
     from .ir import Edge, Group, Mapping, MappingVariable, Node, Port
 else:
-    # Allow running this file directly, e.g. ``python pc2sql/parser.py x.xml``
+    # Allow running this file directly, e.g. ``python pc2sql_cte/parser.py x.xml``
     # or launching it from the debugger, without the
     # "attempted relative import with no known parent package" error.
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from pc2sql.ir import Edge, Group, Mapping, MappingVariable, Node, Port  # type: ignore[import-not-found]
+    from pc2sql_cte.ir import Edge, Group, Mapping, MappingVariable, Node, Port  # type: ignore[import-not-found]
 
 
 def _attr(el: ET.Element, name: str, default: str = "") -> str:
